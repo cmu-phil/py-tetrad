@@ -148,6 +148,15 @@ Record each of these explicitly; they are analysis choices, not defaults.
    constraint on the discovery algorithm itself, so tiers suggested by an
    assistant (or by a repository's knowledge file) are proposals until the
    user adopts them.
+   In a PAG-space search, tiers by default say only that a later variable
+   does not cause an earlier one, so an edge across tiers may still come
+   out `a o-> b` or `a <-> b`. `tiered_background_knowledge=True` on the
+   `run_*` call reads them as in Andrews, Spirtes and Cooper (2020): every
+   edge across tiers is `a --> b`. That is a stronger commitment — an
+   earlier variable adjacent to a later one is a cause of it — and it needs
+   every variable in a tier and nothing in the knowledge but tiers
+   (`search.check_tiered_background_knowledge()` lists what is in the way).
+   Leave it off unless the user adopts that commitment.
 4. **Latent-confounding stance.** If Step 0 produced named candidate latents,
    commit in advance to running a PAG-space search (FCIT, BOSS-FCI, GFCI, …)
    alongside any CPDAG-space search, and to reporting where they disagree.

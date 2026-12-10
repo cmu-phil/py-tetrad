@@ -2,7 +2,6 @@
 ## either from Python or from R. The inputs are all pandas data frames
 ## and the outputs are endpoint-matrix-formatted graphs, also data frames. (In a
 ## future version, we may allow the outputs to be given other formats.)
-from networkx.algorithms.structuralholes import effective_size
 
 # import importlib.resources as importlib_resources
 # import jpype.imports
@@ -228,10 +227,20 @@ class TetradSearch:
         self.SCORE = score_.ConditionalGaussianBicScore()
 
     # singularity_lambda: >= 0 Add lambda to matrix diagonals, < 0 Use pseudoinverse
-    def use_degenerate_gaussian_score(self, penalty_discount=1, structure_prior=0, singularity_lambda=0.0):
+    def use_degenerate_gaussian_score(self, penalty_discount=1, structure_prior=0, singularity_lambda=0.0,
+                                      penalty_per_edge=False):
+        """DG-BIC score.
+
+        penalty_per_edge: charge the penalty for each edge, at the level of evidence the penalty discount implies
+            for an edge between two continuous variables, instead of for each parameter. An edge between two
+            discrete variables has many parameters, so the usual penalty asks much stronger evidence of it and
+            misses it more often. On data with no discrete variable this changes nothing. Off by default, as in
+            Tetrad.
+        """
         self.params.set(Params.PENALTY_DISCOUNT, penalty_discount)
         self.params.set(Params.STRUCTURE_PRIOR, structure_prior)
         self.params.set(Params.SINGULARITY_LAMBDA, singularity_lambda)
+        self._set_since("PENALTY_PER_EDGE", penalty_per_edge, False, "2026-12-02")
         self.SCORE = score_.DegenerateGaussianBicScore()
 
     # Uses covariance as a sufficient statistic
@@ -239,8 +248,14 @@ class TetradSearch:
     # Note: singularity_lambda and do_one_equation_only require a tetrad-current.jar that
     # includes the 2026-8 wrapper wiring fix; older jars silently ignored both.
     def use_basis_function_bic(self, truncation_limit=3, penalty_discount=2, singularity_lambda=0.0,
-                               do_one_equation_only=False, adaptive_basis_selection=True, rank_transform=False):
+                               do_one_equation_only=False, adaptive_basis_selection=True, rank_transform=False,
+                               penalty_per_edge=False):
         """BF-BIC score.
+
+        penalty_per_edge: charge the penalty for each edge instead of for each parameter, as for
+            use_degenerate_gaussian_score. Tetrad's measurements have it helping only together with
+            do_one_equation_only=True; with the score as published it adds false edges. Off by default, as in
+            Tetrad.
 
         rank_transform: rank-transform continuous variables to [-1, 1] before the Legendre embedding. Gives
             every row the same leverage and makes the score's null chi-square on its nominal df; the default
@@ -257,6 +272,7 @@ class TetradSearch:
         self.params.set(Params.DO_ONE_EQUATION_ONLY, do_one_equation_only)
         self.params.set(Params.ADAPTIVE_BASIS_SELECTION, adaptive_basis_selection)
         self.params.set(Params.BASIS_RANK_TRANSFORM, rank_transform)
+        self._set_since("PENALTY_PER_EDGE", penalty_per_edge, False, "2026-12-02")
         self.SCORE = score_.BasisFunctionBicScore()
 
     # Full sample.
@@ -300,9 +316,12 @@ class TetradSearch:
             warnings.warn("singularity_lambda is ignored by the Wilks-based BF-LRT "
                           "(near-singularity is handled internally by rank-aware whitening)",
                           DeprecationWarning, stacklevel=2)
+        # BF-LRT reads doOneEquationOnly in jars built from development on or after 2026-12-02; earlier jars
+        # ignore it. The parameter is one setting shared with BF-BIC, which reads it when the search runs, so it
+        # is changed here only when a value is given: None leaves it as use_basis_function_bic set it, or at
+        # Tetrad's default if nothing has.
         if do_one_equation_only is not None:
-            warnings.warn("do_one_equation_only is not supported by the Wilks-based BF-LRT "
-                          "and is ignored", DeprecationWarning, stacklevel=2)
+            self.params.set(Params.DO_ONE_EQUATION_ONLY, bool(do_one_equation_only))
         self.params.set(Params.ALPHA, alpha)
         self.params.set(Params.TRUNCATION_LIMIT, truncation_limit)
         self.params.set(Params.EFFECTIVE_SAMPLE_SIZE, effective_sample_size)
@@ -565,6 +584,28 @@ class TetradSearch:
     def print_knowledge(self):
         print(self.knowledge)
 
+    def check_tiered_background_knowledge(self):
+        """Returns the reasons, one sentence each, why the current knowledge cannot be used with
+        tiered_background_knowledge=True in run_fci, run_bfci, run_fcit and the other searches for a PAG; an empty
+        list if it can.
+
+        That option reads the tiers as in Andrews, Spirtes and Cooper (2020), "On the Completeness of Causal
+        Discovery in the Presence of Latent Confounding with Tiered Background Knowledge", AISTATS: every edge
+        between an earlier tier and a later one is directed, a --> b. The paper's knowledge is a division of all
+        the variables into two or more tiers and nothing else, so the reasons are: fewer than two tiers with a
+        variable in them, a variable of the data in no tier, or anything besides the tiers (a forbidden or
+        required edge, a tier forbidden within).
+
+        Use the option only if an earlier variable that is adjacent to a later one is a cause of it. A directed
+        edge does not rule out a latent common cause in addition. The paper assumes no selection bias. For data
+        ordered in time it applies when latent confounding is within a time and not across times.
+        """
+        if not hasattr(self.knowledge, "tieredBackgroundKnowledgeProblems"):
+            raise RuntimeError("This tetrad-current.jar predates tiered background knowledge; update to a jar "
+                               "built from development on or after 2026-12-04.")
+        return [str(reason) for reason in
+                self.knowledge.tieredBackgroundKnowledgeProblems(self.data.getVariableNames())]
+
     @staticmethod
     def _ignored(method, name, value, default):
         """Warns when a keyword that Tetrad 8.0.0 no longer reads is given a non-default value. The keyword is kept
@@ -581,6 +622,25 @@ class TetradSearch:
             raise ValueError("fcit_correctness must be 1 (I-map), 2 (score step), or 3 (saturating step)")
         self.params.set(Params.FCIT_CORRECTNESS, fcit_correctness)
         self.params.set(Params.IMAP_ALPHA, imap_alpha)
+
+    def _set_since(self, constant, value, default, since):
+        """Sets a parameter that jars built before the given date do not have. With such a jar only the default
+        can be asked for, since that is what the jar does."""
+        if hasattr(Params, constant):
+            self.params.set(getattr(Params, constant), value)
+        elif value != default:
+            raise RuntimeError(f"This tetrad-current.jar has no {constant} parameter; update to a jar built from "
+                               f"development on or after {since}.")
+
+    def _set_tiered(self, tiered_background_knowledge):
+        """Sets how a search for a PAG reads the tiers. False (the default): a variable in a later tier does not
+        cause one in an earlier tier, so an edge across tiers gets an arrowhead at the later variable and may still
+        be a o-> b or a <-> b. True: the tiered background knowledge of Andrews, Spirtes and Cooper (2020), in
+        which an earlier variable is a cause of any later variable it is adjacent to, so every edge across tiers
+        is a --> b. The knowledge must then be tiers and nothing else, with every variable in a tier and at least
+        two tiers used; otherwise the search stops and says why. See check_tiered_background_knowledge. Set on
+        every run, since self.params is reused across run_* calls."""
+        self._set_since("TIERED_BACKGROUND_KNOWLEDGE", bool(tiered_background_knowledge), False, "2026-12-04")
 
     def _require_test(self, method):
         """Raises a friendly error if no search test has been set. The algorithm wrappers
@@ -947,7 +1007,8 @@ class TetradSearch:
         self.bootstrap_graphs = alg.getBootstrapGraphs()
 
     def run_fci(self, depth=-1, stable_fas=True, max_disc_path_length=-1, complete_rule_set_used=True,
-                guarantee_pag=False, collider_orientation_style=COLLIDER_SEPSETS):
+                guarantee_pag=False, collider_orientation_style=COLLIDER_SEPSETS,
+                tiered_background_knowledge=False):
         self.params.set(Params.DEPTH, depth)
         self.params.set(Params.STABLE_FAS, stable_fas)
         self.params.set(Params.MAX_DISCRIMINATING_PATH_LENGTH, max_disc_path_length)
@@ -956,6 +1017,7 @@ class TetradSearch:
         # Set explicitly: self.params is reused across run_* calls, so leaving this unset would
         # inherit whatever a previous call on this object left behind.
         self.params.set(Params.COLLIDER_ORIENTATION_STYLE, collider_orientation_style)
+        self._set_tiered(tiered_background_knowledge)
 
         self._require_test("run_fci")
         alg = pag.Fci(self.TEST)
@@ -965,12 +1027,13 @@ class TetradSearch:
         self.bootstrap_graphs = alg.getBootstrapGraphs()
 
     def run_fci_max(self, depth=-1, stable_fas=True, max_disc_path_length=-1, complete_rule_set_used=True,
-                    guarantee_pag=False):
+                    guarantee_pag=False, tiered_background_knowledge=False):
         self.params.set(Params.DEPTH, depth)
         self.params.set(Params.STABLE_FAS, stable_fas)
         self.params.set(Params.MAX_DISCRIMINATING_PATH_LENGTH, max_disc_path_length)
         self.params.set(Params.COMPLETE_RULE_SET_USED, complete_rule_set_used)
         self.params.set(Params.GUARANTEE_PAG, guarantee_pag)
+        self._set_tiered(tiered_background_knowledge)
 
         self._require_test("run_fci_max")
         alg = pag.FciMax(self.TEST)
@@ -980,12 +1043,13 @@ class TetradSearch:
         self.bootstrap_graphs = alg.getBootstrapGraphs()
 
     def run_cfci(self, depth=-1, stable_fas=True, max_disc_path_length=-1, complete_rule_set_used=True,
-                 guarantee_pag=False):
+                 guarantee_pag=False, tiered_background_knowledge=False):
         self.params.set(Params.DEPTH, depth)
         self.params.set(Params.STABLE_FAS, stable_fas)
         self.params.set(Params.MAX_DISCRIMINATING_PATH_LENGTH, max_disc_path_length)
         self.params.set(Params.COMPLETE_RULE_SET_USED, complete_rule_set_used)
         self.params.set(Params.GUARANTEE_PAG, guarantee_pag)
+        self._set_tiered(tiered_background_knowledge)
 
         self._require_test("run_cfci")
         alg = pag.Cfci(self.TEST)
@@ -994,11 +1058,13 @@ class TetradSearch:
         self.java = alg.search(self._search_data(), self.params)
         self.bootstrap_graphs = alg.getBootstrapGraphs()
 
-    def run_rfci(self, depth=-1, stable_fas=True, max_disc_path_length=-1, complete_rule_set_used=True, ):
+    def run_rfci(self, depth=-1, stable_fas=True, max_disc_path_length=-1, complete_rule_set_used=True,
+                 tiered_background_knowledge=False):
         self.params.set(Params.DEPTH, depth)
         self.params.set(Params.STABLE_FAS, stable_fas)
         self.params.set(Params.MAX_DISCRIMINATING_PATH_LENGTH, max_disc_path_length)
         self.params.set(Params.COMPLETE_RULE_SET_USED, complete_rule_set_used)
+        self._set_tiered(tiered_background_knowledge)
 
         self._require_test("run_rfci")
         alg = pag.Rfci(self.TEST)
@@ -1009,13 +1075,14 @@ class TetradSearch:
 
     # This is GFCI with the possible d-sep step.
     def run_gfci(self, depth=-1, max_degree=-1, max_disc_path_length=-1, complete_rule_set_used=True,
-                 guarantee_pag=False, fcit_correctness=1, imap_alpha=0.001):
+                 guarantee_pag=False, fcit_correctness=1, imap_alpha=0.001, tiered_background_knowledge=False):
         self.params.set(Params.DEPTH, depth)
         self.params.set(Params.MAX_DEGREE, max_degree)
         self.params.set(Params.COMPLETE_RULE_SET_USED, complete_rule_set_used)
         self.params.set(Params.MAX_DISCRIMINATING_PATH_LENGTH, max_disc_path_length)
         self._ignored("run_gfci", "guarantee_pag", guarantee_pag, False)
         self._set_correctness(fcit_correctness, imap_alpha)
+        self._set_tiered(tiered_background_knowledge)
 
         self._require_test("run_gfci")
         self._require_score("run_gfci")
@@ -1027,13 +1094,14 @@ class TetradSearch:
 
     # This is GFCI without the possible d-sep step
     def run_fges_fci(self, depth=-1, max_degree=-1, max_disc_path_length=-1, complete_rule_set_used=True,
-                 guarantee_pag=False, fcit_correctness=1, imap_alpha=0.001):
+                 guarantee_pag=False, fcit_correctness=1, imap_alpha=0.001, tiered_background_knowledge=False):
         self.params.set(Params.DEPTH, depth)
         self.params.set(Params.MAX_DEGREE, max_degree)
         self.params.set(Params.COMPLETE_RULE_SET_USED, complete_rule_set_used)
         self.params.set(Params.MAX_DISCRIMINATING_PATH_LENGTH, max_disc_path_length)
         self._ignored("run_fges_fci", "guarantee_pag", guarantee_pag, False)
         self._set_correctness(fcit_correctness, imap_alpha)
+        self._set_tiered(tiered_background_knowledge)
 
         self._require_test("run_fges_fci")
         self._require_score("run_fges_fci")
@@ -1044,7 +1112,8 @@ class TetradSearch:
         self.bootstrap_graphs = alg.getBootstrapGraphs()
 
     def run_bfci(self, depth=-1, max_disc_path_length=-1, complete_rule_set_used=True,
-                 guarantee_pag=False, fcit_correctness=1, imap_alpha=0.001, use_bes=True, num_starts=1):
+                 guarantee_pag=False, fcit_correctness=1, imap_alpha=0.001, use_bes=True, num_starts=1,
+                 tiered_background_knowledge=False):
         """BFCI (BOSS-FCI). Experimental in Tetrad 8.0.0: the extra-edge-removal step now follows the shared *-FCI
         formulation with the three-way fcit_correctness choice (see _set_correctness), and its behavior at scale on
         real data has not yet been measured."""
@@ -1055,6 +1124,7 @@ class TetradSearch:
         self.params.set(Params.NUM_STARTS, num_starts)
         self._ignored("run_bfci", "guarantee_pag", guarantee_pag, False)
         self._set_correctness(fcit_correctness, imap_alpha)
+        self._set_tiered(tiered_background_knowledge)
 
         self._require_test("run_bfci")
         self._require_score("run_bfci")
@@ -1065,7 +1135,8 @@ class TetradSearch:
         self.bootstrap_graphs = alg.getBootstrapGraphs()
 
     def run_lv_heuristic(self, num_starts=1, use_bes=True, time_lag=0, use_data_order=True,
-                         output_cpdag=True, complete_rule_set_used=True, max_blocking_path_length=-1):
+                         output_cpdag=True, complete_rule_set_used=True, max_blocking_path_length=-1,
+                         tiered_background_knowledge=False):
         """LV-Heuristic: the PAG of the BOSS DAG. Experimental in Tetrad 8.0.0. Note: earlier versions of this
         method set a BES key the algorithm does not read, so BES was always on; use_bes now reaches the algorithm,
         and its default is True to match what actually ran before."""
@@ -1076,6 +1147,7 @@ class TetradSearch:
         self.params.set(Params.COMPLETE_RULE_SET_USED, complete_rule_set_used)
         self.params.set(Params.MAX_BLOCKING_PATH_LENGTH, max_blocking_path_length)
         self._ignored("run_lv_heuristic", "output_cpdag", output_cpdag, True)
+        self._set_tiered(tiered_background_knowledge)
 
         self._require_score("run_lv_heuristic")
         alg = pag.LvHeuristic(self.SCORE)
@@ -1111,7 +1183,7 @@ class TetradSearch:
     def run_fcit(self, num_starts=1, max_blocking_path_length=5, depth=5, max_disc_path_length=5,
                  guarantee_pag=True, starts_with=1, use_bes=True, use_data_order=True, raskutti_uhler=False,
                  rb_radius=-1, recursive_depth=-1, test_timeout=-1, complete_rule_set_used=True,
-                 fcit_correctness=1, imap_alpha=0.001):
+                 fcit_correctness=1, imap_alpha=0.001, tiered_background_knowledge=False):
         """FCIT. Experimental in Tetrad 8.0.0. starts_with chooses the initial Markov PAG: 1 = BOSS, 2 = GRaSP,
         3 = SP, 4 = complete PAG. fcit_correctness chooses the warrant for the result: 1 = guarantee I-map (default),
         2 = score step, 3 = saturating step; see _set_correctness. For d-separation oracle input, BOSS (starts_with=1)
@@ -1119,6 +1191,7 @@ class TetradSearch:
         self._set_fcit_params("run_fcit", num_starts, max_blocking_path_length, depth, max_disc_path_length,
                               guarantee_pag, starts_with, use_bes, use_data_order, raskutti_uhler, rb_radius,
                               recursive_depth, test_timeout, complete_rule_set_used, fcit_correctness, imap_alpha)
+        self._set_tiered(tiered_background_knowledge)
 
         self._require_test("run_fcit")
         self._require_score("run_fcit")
@@ -1130,12 +1203,14 @@ class TetradSearch:
 
     def run_fcit_zm(self, num_starts=1, depth=5, max_disc_path_length=5, starts_with=1, use_bes=True,
                     use_data_order=True, raskutti_uhler=False, rb_radius=-1, recursive_depth=-1, test_timeout=-1,
-                    complete_rule_set_used=True, fcit_correctness=1, imap_alpha=0.001):
+                    complete_rule_set_used=True, fcit_correctness=1, imap_alpha=0.001,
+                    tiered_background_knowledge=False):
         """FCIT-ZM: FCIT with every proposed change judged on the Zhang MAG side. Experimental in Tetrad 8.0.0. Takes
         the same fcit_correctness choice as run_fcit."""
         self._set_fcit_params("run_fcit_zm", num_starts, 5, depth, max_disc_path_length, True, starts_with, use_bes,
                               use_data_order, raskutti_uhler, rb_radius, recursive_depth, test_timeout,
                               complete_rule_set_used, fcit_correctness, imap_alpha)
+        self._set_tiered(tiered_background_knowledge)
 
         self._require_test("run_fcit_zm")
         self._require_score("run_fcit_zm")
@@ -1151,7 +1226,8 @@ class TetradSearch:
                       covered_depth=4, singular_depth=1,
                       nonsingular_depth=1, ordered_alg=False,
                       raskutti_uhler=False, use_data_order=True,
-                      num_starts=1, guarantee_pag=False, fcit_correctness=1, imap_alpha=0.001):
+                      num_starts=1, guarantee_pag=False, fcit_correctness=1, imap_alpha=0.001,
+                      tiered_background_knowledge=False):
         # GRaSP
         self.params.set(Params.GRASP_DEPTH, covered_depth)
         self.params.set(Params.GRASP_SINGULAR_DEPTH, singular_depth)
@@ -1169,6 +1245,7 @@ class TetradSearch:
         self.params.set(Params.STABLE_FAS, stable_fas)
         self.params.set(Params.MAX_DISCRIMINATING_PATH_LENGTH, max_disc_path_length)
         self.params.set(Params.COMPLETE_RULE_SET_USED, complete_rule_set_used)
+        self._set_tiered(tiered_background_knowledge)
 
         self._require_test("run_grasp_fci")
         self._require_score("run_grasp_fci")
@@ -1179,12 +1256,13 @@ class TetradSearch:
         self.bootstrap_graphs = alg.getBootstrapGraphs()
 
     def run_sp_fci(self, max_disc_path_length=-1, complete_rule_set_used=True, depth=-1,
-                   guarantee_pag=False, fcit_correctness=1, imap_alpha=0.001):
+                   guarantee_pag=False, fcit_correctness=1, imap_alpha=0.001, tiered_background_knowledge=False):
         self.params.set(Params.MAX_DISCRIMINATING_PATH_LENGTH, max_disc_path_length)
         self.params.set(Params.COMPLETE_RULE_SET_USED, complete_rule_set_used)
         self.params.set(Params.DEPTH, depth)
         self._ignored("run_sp_fci", "guarantee_pag", guarantee_pag, False)
         self._set_correctness(fcit_correctness, imap_alpha)
+        self._set_tiered(tiered_background_knowledge)
 
         self._require_test("run_sp_fci")
         self._require_score("run_sp_fci")
